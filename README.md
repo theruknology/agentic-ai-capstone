@@ -3,7 +3,6 @@
 ![Version](https://img.shields.io/badge/version-2.0.0-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.11-green?style=flat-square)
 ![Docker](https://img.shields.io/badge/docker-compose-blue?style=flat-square&logo=docker)
-![Status](https://img.shields.io/badge/status-production_ready-success?style=flat-square)
 
 This is an autonomous, event-driven recruitment platform designed to automate the technical evaluation lifecycle. 
 
@@ -16,7 +15,7 @@ Unlike linear automation scripts, this system utilizes a **Cyclic State Graph** 
 ### 1. Event-Driven Core
 The system rejects tight coupling in favor of an asynchronous **Producer-Consumer** model:
 * **Producer (Portal):** Ingests PDF resumes, writes atomic metadata to a Redis Hash, and pushes a job identifier to a Redis List (`resume_queue`).
-* **Consumer (Worker):** A blocking-pop worker service that consumes jobs instantly. This ensures 0ms latency between submission and processing start.
+* **Consumer (Worker):** A blocking-pop worker service that picks up jobs as they arrive, without polling.
 
 ### 2. Cognitive State Machine (PEC Framework)
 We implement the **Planner-Executor-Critic** framework to distribute cognitive load:
