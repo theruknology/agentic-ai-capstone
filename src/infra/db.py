@@ -1,12 +1,14 @@
-import os
 import redis
-from dotenv import load_dotenv
 
-load_dotenv()
+from src import config
+
 
 def get_redis_client():
-    return redis.Redis(
-        host=os.getenv("REDIS_HOST", "localhost"),
-        port=int(os.getenv("REDIS_PORT", 6379)),
-        decode_responses=True
-    )
+    return redis.Redis(host=config.REDIS_HOST, port=config.REDIS_PORT, decode_responses=True)
+
+
+def is_online(client) -> bool:
+    try:
+        return bool(client.ping())
+    except redis.RedisError:
+        return False

@@ -1,230 +1,90 @@
+"""Where recruiters read the results. Run: streamlit run src/ui/recruiter_dash.py"""
 import sys
-import streamlit as st
-import os
-import shutil
+from pathlib import Path
+
 import pandas as pd
-import json
-import time
 import plotly.express as px
-import plotly.graph_objects as go
-from datetime import datetime
+import streamlit as st
 
-# --- PATH SETUP ---
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.ai_engine.graph import HiringOrchestrator
-from src.infra.db import get_redis_client
+from src import config, reports
+from src.infra import queue
+from src.infra.db import get_redis_client, is_online
 
-# --- CONFIGURATION ---
-DATA_DIR = "data"
-RESUME_DIR = os.path.join(DATA_DIR, "inbox")
-JOB_DIR = os.path.join(DATA_DIR, "jobs")
-REPORTS_DIR = "reports"
+st.set_page_config(page_title="CV Screener", page_icon="📄", layout="wide")
+client = get_redis_client()
+online = is_online(client)
 
-os.makedirs(RESUME_DIR, exist_ok=True)
-os.makedirs(JOB_DIR, exist_ok=True)
-os.makedirs(REPORTS_DIR, exist_ok=True)
-
-# Connect to Redis
-try:
-    redis_client = get_redis_client()
-    redis_connected = True
-except:
-    redis_connected = False
-
-# --- PAGE CONFIG ---
-st.set_page_config(
-    page_title="J*bLess Admin", 
-    page_icon="🔥", 
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
-
-# Custom Styling
-st.markdown("""
-    <style>
-    .metric-card {background-color: #f0f2f6; border-radius: 10px; padding: 20px; text-align: center;}
-    .stProgress > div > div > div > div {background-color: #FF4B4B;}
-    </style>
-""", unsafe_allow_html=True)
-
-# --- SIDEBAR (Batch Upload & Status) ---
 with st.sidebar:
-    st.title("🔥 J*bLess")
-    st.caption("Recruiter Control Center")
-    
-    # 1. Quick Batch Upload
-    with st.expander("⚡ Quick Batch Upload", expanded=True):
-        st.write("Drop multiple PDFs here to auto-queue them.")
-        batch_files = st.file_uploader("Upload Resumes", type="pdf", accept_multiple_files=True, label_visibility="collapsed")
-        
-        if batch_files and st.button("Process Batch"):
-            if not redis_connected:
-                st.error("Redis Offline!")
+    st.header("Add CVs")
+    with st.form("batch", clear_on_submit=True):
+        uploads = st.file_uploader("PDF files", type="pdf", accept_multiple_files=True)
+        if st.form_submit_button("Add to queue") and uploads:
+            if not online:
+                st.error("Redis is offline.")
             else:
-                progress_text = st.empty()
-                bar = st.progress(0)
-                
-                for i, file in enumerate(batch_files):
-                    # Save File to Inbox (Worker will ingest it)
-                    save_path = os.path.join(RESUME_DIR, file.name)
-                    with open(save_path, "wb") as f:
-                        f.write(file.getbuffer())
-                    
-                    # Create Placeholder Metadata
-                    candidate_key = f"candidate:{file.name}"
-                    redis_client.hset(candidate_key, mapping={
-                        "name": os.path.splitext(file.name)[0].replace("_", " ").title(),
-                        "email": "N/A (Batch Upload)",
-                        "status": "queued",
-                        "submitted_at": datetime.now().isoformat()
-                    })
-                    
-                    # Push to Queue
-                    redis_client.lpush("resume_queue", file.name)
-                    bar.progress((i + 1) / len(batch_files))
-                
-                st.success(f"Queued {len(batch_files)} candidates!")
-                time.sleep(2)
-                st.rerun()
+                for upload in uploads:
+                    try:
+                        name = Path(upload.name).stem.replace("_", " ")
+                        queue.submit(client, name, "", upload.getvalue())
+                    except ValueError as exc:
+                        st.error(f"{upload.name}: {exc}")
+                st.success("Added.")
+    st.header("Status")
+    st.write("Redis:", "online" if online else "offline")
+    if online:
+        st.metric("Waiting", client.llen(queue.QUEUE))
+        st.metric("Being screened", client.llen(queue.ACTIVE))
+    st.button("Refresh")
 
-    st.divider()
-    
-    # 2. System Status
-    st.subheader("System Status")
-    groq_status = "✅ Online" if os.getenv("GROQ_API_KEY") else "❌ Offline"
-    redis_status = "✅ Connected" if redis_connected else "❌ Disconnected"
-    
-    c1, c2 = st.columns(2)
-    c1.metric("AI Engine", groq_status)
-    c2.metric("Event Bus", redis_status)
+st.title("CV Screener")
+st.caption("Scores are a starting point for reading CVs, not a decision.")
+results, job_tab = st.tabs(["Results", "Job description"])
 
-    if redis_connected:
-        queue_len = redis_client.llen("resume_queue")
-        st.metric("Live Queue Depth", f"{queue_len} Jobs")
-
-# --- MAIN HELPERS ---
-def load_data():
-    reports = []
-    files = [f for f in os.listdir(REPORTS_DIR) if f.endswith("_report.json")]
-    for f in files:
-        try:
-            with open(os.path.join(REPORTS_DIR, f)) as file:
-                data = json.load(file)
-                meta = data.get("evaluation_metadata", {})
-                details = data.get("full_details", {})
-                screening = details.get("screening", {})
-                
-                reports.append({
-                    "Candidate": meta.get("candidate_id", "Unknown"),
-                    "Email": meta.get("candidate_email", "N/A"),
-                    "Score": data.get("match_score", 0),
-                    "Status": "Passed" if data.get("match_score", 0) >= 70 else "Rejected",
-                    "Missing Skills": len(screening.get("missing_skills", [])),
-                    "File": f,
-                    "Timestamp": meta.get("timestamp", "")
-                })
-        except Exception as e:
-            continue
-    return pd.DataFrame(reports)
-
-# --- MAIN CONTENT ---
-st.title("📊 J*bLess Dashboard")
-
-# Top Level Metrics
-df = load_data()
-if not df.empty:
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Candidates", len(df))
-    m2.metric("Avg Match Score", f"{df['Score'].mean():.1f}%")
-    m3.metric("Top Talent (>80%)", len(df[df['Score'] >= 80]))
-    m4.metric("Avg Skills Missing", f"{df['Missing Skills'].mean():.1f}")
-else:
-    st.info("Waiting for data... Use the Sidebar to upload resumes.")
-
-# Tabs
-tab_analysis, tab_config = st.tabs(["📈 Rankings & Analysis", "📝 Job Config"])
-
-# --- TAB 1: ANALYTICS ---
-with tab_analysis:
-    if df.empty:
-        st.warning("No data available yet.")
+with results:
+    rows = reports.load_all()
+    if not rows:
+        st.info("Nothing screened yet. Add CVs on the left and start the worker.")
     else:
-        # Charts
-        c1, c2 = st.columns([2, 1])
-        with c1:
-            fig = px.histogram(df, x="Score", nbins=10, 
-                               color="Status", 
-                               color_discrete_map={"Passed": "#FF4B4B", "Rejected": "#333333"},
-                               title="Match Score Distribution")
-            st.plotly_chart(fig, use_container_width=True)
-            
-        with c2:
-            fig2 = px.pie(df, names="Status", hole=0.4, color="Status",
-                          color_discrete_map={"Passed": "#FF4B4B", "Rejected": "#D3D3D3"})
-            st.plotly_chart(fig2, use_container_width=True)
-
-        st.divider()
-        st.subheader("📋 Candidate Leaderboard")
-        
-        st.dataframe(
-            df.sort_values(by="Score", ascending=False),
-            column_config={
-                "Score": st.column_config.ProgressColumn(
-                    "Match Score", format="%d%%", min_value=0, max_value=100,
-                ),
-            },
-            hide_index=True,
-            use_container_width=True
+        table = pd.DataFrame(
+            {
+                "Name": [r["name"] for r in rows],
+                "Score": [r["match_score"] for r in rows],
+                "Checked by critic": ["No, read it yourself" if r["needs_review"] else "Yes" for r in rows],
+                "Missing skills": [len(r["screening"]["missing_skills"]) for r in rows],
+                "Attempts": [r["attempts"] for r in rows],
+            }
         )
+        a, b, c = st.columns(3)
+        a.metric("Screened", len(table))
+        b.metric("Average score", f"{table['Score'].mean():.0f}")
+        c.metric("Need a person", sum(r["needs_review"] for r in rows))
+        st.plotly_chart(px.histogram(table, x="Score", nbins=10, color="Checked by critic", range_x=[0, 100]))
+        st.dataframe(table, hide_index=True)
 
-        st.divider()
-        st.subheader("🔍 Deep Dive")
-        
-        selected_name = st.selectbox("Select Candidate:", df["Candidate"].unique())
-        
-        if selected_name:
-            row = df[df["Candidate"] == selected_name].iloc[0]
-            with open(os.path.join(REPORTS_DIR, row["File"])) as f:
-                full_report = json.load(f)
-                
-            details = full_report.get("full_details", {})
-            screening = details.get("screening", {})
-            
-            col_l, col_r = st.columns([1, 2])
-            
-            with col_l:
-                fig_gauge = go.Figure(go.Indicator(
-                    mode = "gauge+number", value = row["Score"],
-                    title = {'text': "Fit Score"},
-                    gauge = {'axis': {'range': [0, 100]}, 'bar': {'color': "#FF4B4B"}}
-                ))
-                st.plotly_chart(fig_gauge, use_container_width=True)
-                
-                with st.expander("🚫 Missing Skills", expanded=True):
-                    for skill in screening.get("missing_skills", []):
-                        st.write(f"- ❌ {skill}")
+        pick = st.selectbox("Read a report", range(len(rows)), format_func=lambda i: rows[i]["name"])
+        report = rows[pick]
+        if report["needs_review"]:
+            st.warning("The critic did not approve this one. Its concerns: " + "; ".join(report["critique"]["issues"]))
+        st.metric("Score", f"{report['match_score']:.0f}/100")
+        st.write(report["screening"]["reasoning"])
+        left, right = st.columns(2)
+        left.subheader("Shown in the CV")
+        left.write(report["screening"]["matching_skills"] or "None found")
+        right.subheader("Not found")
+        right.write(report["screening"]["missing_skills"] or "Nothing missing")
+        st.subheader("Interview questions")
+        for question in report["questions"]["questions"]:
+            st.write("-", question)
+        st.subheader("Practical task")
+        for task in report["assessment"]["tasks"]:
+            st.write("-", task)
 
-            with col_r:
-                st.markdown("### 🧠 AI Analysis")
-                st.info(screening.get("reasoning", "No analysis."))
-                
-                st.markdown("### 🛠️ Assessment Plan")
-                plan = details.get("plan", {}).get("steps", [])
-                for step in plan:
-                    st.write(f"1. {step}")
-
-# --- TAB 2: CONFIG ---
-with tab_config:
-    st.subheader("Job Description Editor")
-    current_job = ""
-    if os.path.exists(os.path.join(JOB_DIR, "current_job.txt")):
-        with open(os.path.join(JOB_DIR, "current_job.txt")) as f:
-            current_job = f.read()
-            
-    new_job = st.text_area("Update Job Description (Candidates see this!)", value=current_job, height=400)
-    
-    if st.button("💾 Save Changes"):
-        with open(os.path.join(JOB_DIR, "current_job.txt"), "w") as f:
-            f.write(new_job)
-        st.success("Job Updated! Candidates will see the new description immediately.")
+with job_tab:
+    current = config.JOB_FILE.read_text(encoding="utf-8") if config.JOB_FILE.exists() else ""
+    updated = st.text_area("Used for every new application", value=current, height=400)
+    if st.button("Save"):
+        config.JOB_FILE.parent.mkdir(parents=True, exist_ok=True)
+        config.JOB_FILE.write_text(updated, encoding="utf-8")
+        st.success("Saved.")

@@ -1,91 +1,68 @@
-import time
-from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_groq import ChatGroq
-from langchain_core.prompts import ChatPromptTemplate
-from dotenv import load_dotenv
-from src.infra.logger import logger, log_latency
+"""Search inside one candidate's CV. Results never mix candidates."""
+import re
 
-load_dotenv()
-DB_PATH = "chroma_db"
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-class AgenticRAG:
-    def __init__(self):
-        self.embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
-        self.db = Chroma(persist_directory=DB_PATH, embedding_function=self.embeddings)
-        self.llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0)
+from src import config
 
-    @log_latency
-    def retrieve_candidates(self, job_description: str, k: int = 5):
-        logger.info(f"🔍 HOP 1: Retrieving top {k} chunks...")
-        # Fetch more initially to allow for filtering
-        results = self.db.similarity_search(job_description, k=k*2)
-        return results
 
-    @log_latency
-    def assess_relevance(self, job_description: str, retrieved_docs):
-        logger.info("🔍 HOP 2: Agentic Relevance Filter...")
-        relevant_candidates = []
-        seen_sources = set()
-        
-        prompt = ChatPromptTemplate.from_template(
-            """
-            You are a strict recruiter.
-            Job: {job}
-            Resume Excerpt: {resume_text}
-            
-            Is this candidate relevant? Return ONLY "YES" or "NO".
-            """
+class ResumeStore:
+    def __init__(self, embeddings=None, persist_dir=None):
+        from langchain_chroma import Chroma
+
+        if embeddings is None:
+            from langchain_huggingface import HuggingFaceEmbeddings
+
+            embeddings = HuggingFaceEmbeddings(model_name=config.EMBEDDING_MODEL)
+        self.db = Chroma(
+            collection_name="resumes",
+            embedding_function=embeddings,
+            persist_directory=str(persist_dir or config.CHROMA_DIR),
         )
-        chain = prompt | self.llm
+        self.splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
 
-        for doc in retrieved_docs:
-            source = doc.metadata.get("source", "Unknown")
-            if source in seen_sources: continue
-            
-            try:
-                # Fast check
-                res = chain.invoke({"job": job_description, "resume_text": doc.page_content})
-                if "YES" in res.content.upper():
-                    relevant_candidates.append(doc)
-                    seen_sources.add(source)
-                    logger.info(f"   ✅ Kept Candidate: {source}")
-                else:
-                    logger.info(f"   ❌ Dropped Candidate: {source}")
-            except Exception as e:
-                logger.error(f"Filter error: {e}")
-                
-        return relevant_candidates
+    def add(self, candidate_id: str, text: str) -> int:
+        """Store a CV, replacing any earlier version of it."""
+        self.db.delete(where={"candidate_id": candidate_id})
+        chunks = self.splitter.split_text(text)
+        if chunks:
+            self.db.add_texts(
+                chunks,
+                metadatas=[{"candidate_id": candidate_id, "position": i} for i in range(len(chunks))],
+                ids=[f"{candidate_id}:{i}" for i in range(len(chunks))],
+            )
+        return len(chunks)
 
-    @log_latency
-    def verify_missing_skills(self, doc, missing_skills):
-        """
-        HOP 3: Gap Verification.
-        If Agent says 'Missing Python', we re-query the DB specifically for 'Python' 
-        in this resume to ensure it wasn't just missed in the chunking.
-        """
-        if not missing_skills:
-            return []
+    def search(self, candidate_id: str, query: str, k: int = 2) -> list[str]:
+        hits = self.db.similarity_search(query, k=k, filter={"candidate_id": candidate_id})
+        return [hit.page_content for hit in hits]
 
-        logger.info(f"🔍 HOP 3: Verifying {len(missing_skills)} missing skills...")
-        verified_missing = []
-        
-        for skill in missing_skills:
-            # Re-query specifically for this skill
-            query = f"{skill} experience usage context"
-            # In a real app, you would filter by source. 
-            # Here we search globally but check if the result matches our current doc's content.
-            results = self.db.similarity_search(query, k=3)
-            
-            found = False
-            for r in results:
-                # If we find the skill in a chunk that belongs to the same source
-                if r.metadata.get("source") == doc.metadata.get("source"):
-                    logger.warning(f"   ⚠️ Correction: Found '{skill}' in deeper search!")
-                    found = True
-                    break
-            
-            if not found:
-                verified_missing.append(skill)
-                
-        return verified_missing
+    def context_for(self, candidate_id: str, text: str, job: str) -> str:
+        """The whole CV if it fits, otherwise the parts most relevant to the job, in their original order."""
+        if len(text) <= config.MAX_CONTEXT_CHARS:
+            return text
+        k = config.MAX_CONTEXT_CHARS // 1000
+        hits = self.db.similarity_search(job, k=k, filter={"candidate_id": candidate_id})
+        hits.sort(key=lambda hit: hit.metadata["position"])
+        return "\n...\n".join(hit.page_content for hit in hits)
+
+
+def mentions(skill: str, text: str) -> bool:
+    """True if the skill appears as its own word: "Java" does not match "JavaScript"."""
+    return re.search(rf"(?<![\w+#]){re.escape(skill.strip())}(?![\w+#])", text, re.IGNORECASE) is not None
+
+
+def confirm_missing(skills: list[str], candidate_id: str, text: str, store: ResumeStore, agents) -> list[str]:
+    """Drop skills from the missing list if the CV does show them.
+
+    An exact mention settles it. Otherwise the closest parts of the CV go to the model,
+    which can spot a skill described in other words.
+    """
+    missing = []
+    for skill in skills:
+        if mentions(skill, text):
+            continue
+        excerpt = "\n...\n".join(store.search(candidate_id, skill))
+        if not excerpt or not agents.shows_skill(skill, excerpt):
+            missing.append(skill)
+    return missing
